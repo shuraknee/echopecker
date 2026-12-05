@@ -1,0 +1,146 @@
+diff --git a/packages/core/src/model-retry.ts b/packages/core/src/model-retry.ts
+index f37196ed..3576ccd1 100644
+--- a/packages/core/src/model-retry.ts
++++ b/packages/core/src/model-retry.ts
+@@ -19,13 +19,20 @@ const retryAfter = (input: Input) => {
+   return undefined
+ }
+ 
+-// Exponential from 2s capped at 10s per gap, for 10 retries: 2, 4, 8, then 10 × 7, about 84s of
+-// waiting when every attempt fails (67–101s with jitter). `min` takes the faster schedule, so the
+-// cap applies per gap; `max` with `recurs` bounds the count.
+-const schedule = Schedule.max([
+-  Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("10 seconds")]),
+-  Schedule.recurs(10),
+-]).pipe(
++// Additional sends after the initial request. Override on the OpenCode server.
++const FIXED_INTERVAL_MS = 1000
++const FIXED_WINDOW_MS = 72 * 60 * 60 * 1000
++const GENERAL_RETRIES = 10
++function modelHttpRetries() {
++  const raw = process.env.OPENCODE_MODEL_HTTP_RETRIES
++  if (raw === undefined) return GENERAL_RETRIES
++  const value = Number(raw)
++  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value))
++    throw new Error("OPENCODE_MODEL_HTTP_RETRIES must be a non-negative integer")
++  return value
++}
++
++const schedule = Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced("10 seconds")]).pipe(
+   Schedule.jittered,
+   Schedule.setInputType<Input>(),
+   Schedule.modifyDelay(({ input, duration: delay }) => {
+@@ -68,12 +75,33 @@ export const policy = Effect.gen(function* () {
+   const step = yield* Schedule.toStep(schedule)
+   const unreachable = yield* Schedule.toStep(unreachableSchedule)
+   let attempt = 1
++  const httpRetries = modelHttpRetries()
++  const mode = process.env.OPENCODE_MODEL_HTTP_RETRY_MODE ?? "fixed-72h"
++  const windowMs = mode === "fixed-72h" ? FIXED_WINDOW_MS : mode === "fixed-5m" ? 300_000 : 0
++  const capped = process.env.OPENCODE_MODEL_HTTP_RETRIES !== undefined
++  let deadline: number | undefined
++  let generalRetries = 0
+   let timeouts = 0
+   return (input: Input) =>
+     Effect.gen(function* () {
+       const now = yield* Clock.currentTimeMillis
+       // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
+-      const next = yield* (input.retry && isUnreachable(input.cause) ? unreachable : step)(now, input).pipe(
++      const offline = input.retry && isUnreachable(input.cause)
++      if (!offline) {
++        const status = input.cause.status
++        const modelHttp = status === 429 || (status !== undefined && status >= 500 && status < 600)
++        if (windowMs && modelHttp && input.retry) {
++          deadline ??= now + windowMs
++          const delay = Math.max(FIXED_INTERVAL_MS, input.cause.retryAfterMs ?? 0)
++          if (now + delay > deadline || (capped && generalRetries >= httpRetries))
++            return undefined
++          generalRetries++
++          return { attempt: ++attempt, delay, retry: true }
++        }
++        if (generalRetries >= (modelHttp ? httpRetries : GENERAL_RETRIES)) return undefined
++        generalRetries++
++      }
++      const next = yield* (offline ? unreachable : step)(now, input).pipe(
+         Pull.catchDone(() => Effect.succeed(undefined)),
+       )
+       if (!next) return undefined
+diff --git a/packages/core/test/session-runner-retry.test.ts b/packages/core/test/session-runner-retry.test.ts
+index c6f1402f..de2c3e12 100644
+--- a/packages/core/test/session-runner-retry.test.ts
++++ b/packages/core/test/session-runner-retry.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, test } from "bun:test"
+-import { AIError, HttpContext, ProviderInternalError, TransportError } from "@opencode/ai/effect"
++import { AIError, HttpContext, ProviderInternalError, RateLimitError, TransportError } from "@opencode/ai/effect"
+ import { ModelRetry } from "@opencode/core/model-retry"
+ import { Agent } from "@opencode/schema/agent"
+ import { Model } from "@opencode/schema/model"
+@@ -52,6 +52,67 @@ const decisions = (cause: AIError, count: number) =>
+   })
+ 
+ describe("SessionRunnerRetry.policy", () => {
++  for (const [status, limit] of [[429, 0], [500, 2], [503, 12]]) {
++    it.effect(`allows ${limit} retries for HTTP ${status}`, () =>
++      Effect.gen(function* () {
++        const previous = process.env.OPENCODE_MODEL_HTTP_RETRIES
++        process.env.OPENCODE_MODEL_HTTP_RETRIES = String(limit)
++        try {
++          const details = { message: "busy", http: new HttpContext({ url: "https://model.test", status, headers: {} }) }
++          const cause = new AIError({
++            reason: status === 429 ? new RateLimitError(details) : new ProviderInternalError(details),
++          })
++          expect(yield* decisions(cause, limit + 1)).toEqual([...Array(limit).fill(true), false])
++        } finally {
++          if (previous === undefined) delete process.env.OPENCODE_MODEL_HTTP_RETRIES
++          else process.env.OPENCODE_MODEL_HTTP_RETRIES = previous
++        }
++      }),
++    )
++  }
++
++  it.effect("defaults to one-second retries through the 72-hour boundary", () =>
++    Effect.gen(function* () {
++      const decide = yield* ModelRetry.policy
++      const cause = new AIError({
++        reason: new ProviderInternalError({
++          message: "busy",
++          http: new HttpContext({ url: "https://model.test", status: 503, headers: {} }),
++        }),
++      })
++      for (let i = 0; i < 12; i++) expect((yield* decide(input(cause)))?.delay).toBe(1000)
++      yield* TestClock.adjust(Duration.millis(259_199_000))
++      expect((yield* decide(input(cause)))?.delay).toBe(1000)
++      yield* TestClock.adjust(Duration.millis(1))
++      expect(yield* decide(input(cause))).toBeUndefined()
++    }),
++  )
++
++  it.effect("fits fixed retries and provider delays into one five-minute window", () =>
++    Effect.gen(function* () {
++      const previous = process.env.OPENCODE_MODEL_HTTP_RETRY_MODE
++      process.env.OPENCODE_MODEL_HTTP_RETRY_MODE = "fixed-5m"
++      try {
++        const decide = yield* ModelRetry.policy
++        const cause = new AIError({
++          reason: new RateLimitError({
++            message: "busy",
++            http: new HttpContext({ url: "https://model.test", status: 429, headers: {} }),
++            retryAfterMs: 3500,
++          }),
++        })
++        expect((yield* decide(input(cause)))?.delay).toBe(3500)
++        yield* TestClock.adjust(Duration.millis(296_500))
++        expect((yield* decide(input(cause)))?.delay).toBe(3500)
++        yield* TestClock.adjust(Duration.millis(1))
++        expect(yield* decide(input(cause))).toBeUndefined()
++      } finally {
++        if (previous === undefined) delete process.env.OPENCODE_MODEL_HTTP_RETRY_MODE
++        else process.env.OPENCODE_MODEL_HTTP_RETRY_MODE = previous
++      }
++    }),
++  )
++
+   it.effect("stops retrying transport timeouts after three attempts", () =>
+     Effect.gen(function* () {
+       expect(yield* decisions(timeout, 4)).toEqual([true, true, true, false])
